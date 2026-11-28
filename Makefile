@@ -1,40 +1,47 @@
-MCU        := atmega328p # Microcontroller
+MCU        := atmega328p
 PART       := m328p
-F_CPU      := 16000000UL # Clock speed
-PORT       := COM3 # Serial port
-BAUD       := 115200 # Serial speed for flashing
+F_CPU      := 16000000UL
+PORT       := COM3
+BAUD       := 115200
 PROGRAMMER := arduino
-OPT        := -Oz # Optimizations
+OPT        := -Os
 TARGET     := main
 
-CC         := avr-gcc # Compiler
-OBJCOPY    := avr-objcopy # Object file conversion
-SIZE       := avr-size # Size of the binary
-AVRDUDE    := avrdude # Flashing tool
+CC         := avr-gcc
+OBJCOPY    := avr-objcopy
+SIZE       := avr-size
+AVRDUDE    := avrdude
 
-CFLAGS     := -mmcu=$(MCU) -DF_CPU=$(F_CPU) $(OPT) -Wall -Wextra -std=gnu11
+CFLAGS     := -mmcu=$(MCU) -DF_CPU=$(F_CPU) $(OPT) -Wall -Wextra -std=gnu11 -MMD -MP
 
-SRCS       := $(TARGET).c
+SRCS       := main.c uart.c console.c
+OBJS       := $(SRCS:.c=.o)
+DEPS       := $(SRCS:.c=.d)
 ELF        := $(TARGET).elf
-HEX        := $(TARGET).hex # Ideal for flashing 
+HEX        := $(TARGET).hex
 
-.PHONY: all build size flash clean 
+.PHONY: all build size flash clean
 
 all: build size
 
 build: $(HEX)
 
-$(ELF): $(SRCS) # Normal compilation to ELF format
-	$(CC) $(CFLAGS) $< -o $@
+%.o: %.c
+	$(CC) $(CFLAGS) -c $< -o $@
 
-$(HEX): $(ELF) # Convert ELF to HEX format for flashing (and remove EEPROM section)
-	$(OBJCOPY) -O ihex -R .eeprom $< $@ 
+$(ELF): $(OBJS)
+	$(CC) $(CFLAGS) $(OBJS) -o $@
+
+$(HEX): $(ELF)
+	$(OBJCOPY) -O ihex -R .eeprom $< $@
 
 size: $(ELF)
-	$(SIZE) -C --mcu=$(MCU) $< || $(SIZE) $<
+	$(SIZE) $<
 
 flash: $(HEX)
 	$(AVRDUDE) -p $(PART) -c $(PROGRAMMER) -P $(PORT) -b $(BAUD) -U flash:w:$<:i
 
 clean:
-	rm -f $(ELF) $(HEX)
+	cmd /c del /f /q $(OBJS) $(DEPS) $(ELF) $(HEX) 2>nul || exit 0
+
+-include $(DEPS)
