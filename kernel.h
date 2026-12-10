@@ -11,14 +11,23 @@
 typedef enum {
     TASK_UNUSED = 0,
     TASK_READY,
-    TASK_RUNNING
+    TASK_RUNNING,
+    TASK_BLOCKED
 } task_state_t;
+
+typedef struct mutex {
+    volatile bool locked;
+    volatile uint8_t owner;
+    struct mutex *next;
+} mutex_t;
 
 typedef struct {
     uint8_t *sp;
     uint8_t *stack_base;
     uint16_t stack_size;
+    uint32_t wake_tick;
     uint32_t cpu_ticks;
+    const mutex_t *wait_mutex;
     task_state_t state;
     uint8_t priority;
     uint8_t id;
@@ -30,9 +39,15 @@ int8_t task_create(const char *name, void (*entry)(void),
                    uint8_t *stack, uint16_t stack_size, uint8_t priority);
 bool task_kill(uint8_t id);
 void yield(void);
+void task_sleep(uint32_t ms);
 void kernel_start(void) __attribute__((noreturn));
 
-// Kernel telemetry & introspection
+// Synchronization primitives
+void mutex_init(mutex_t *m);
+void mutex_lock(mutex_t *m);
+void mutex_unlock(mutex_t *m);
+
+// Kernel telemetry & introspection (for ps / mem commands)
 const tcb_t *kernel_get_tcb(uint8_t id);
 uint8_t kernel_current_task_id(void);
 uint16_t kernel_task_stack_used(uint8_t id);
