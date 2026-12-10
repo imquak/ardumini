@@ -8,10 +8,18 @@
 #include <avr/pgmspace.h>
 #include <stddef.h>
 
+// In standalone OLED mode, PB5 is used by hardware SPI SCK, so move status LED to PD4
+#ifdef CONSOLE_STANDALONE
+#define LED_DDR  DDRD
+#define LED_PORT PORTD
+#define LED_PIN  PIND
+#define LED_BIT  PD4
+#else
 #define LED_DDR  DDRB
 #define LED_PORT PORTB
 #define LED_PIN  PINB
 #define LED_BIT  PB5
+#endif
 
 #define SHELL_STACK_SIZE 224U
 #define BLINK_STACK_SIZE 112U

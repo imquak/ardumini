@@ -1,8 +1,14 @@
 #include "console.h"
 #include "kernel.h"
-#include "uart.h"
 #include <avr/io.h>
 #include <avr/interrupt.h>
+
+#ifdef CONSOLE_STANDALONE
+#include "ps2.h"
+#include "ssd1306.h"
+#else
+#include "uart.h"
+#endif
 
 static mutex_t console_mutex;
 static volatile uint8_t console_lock_depth = 0;
@@ -10,7 +16,12 @@ static volatile uint8_t console_lock_depth = 0;
 void console_init(void) {
     mutex_init(&console_mutex);
     console_lock_depth = 0;
+#ifdef CONSOLE_STANDALONE
+    ps2_init();
+    ssd1306_init();
+#else
     uart_init();
+#endif
 }
 
 void console_lock(void) {
@@ -44,30 +55,59 @@ void console_unlock(void) {
 }
 
 void console_putc(char c) {
+#ifdef CONSOLE_STANDALONE
+    ssd1306_putc(c);
+#else
     uart_putc(c);
+#endif
 }
 
 char console_getc(void) {
+#ifdef CONSOLE_STANDALONE
+    return ps2_getc();
+#else
     return uart_getc();
+#endif
 }
 
 bool console_try_getc(char *c) {
+#ifdef CONSOLE_STANDALONE
+    return ps2_try_getc(c);
+#else
     return uart_try_getc(c);
+#endif
 }
 
 bool console_available(void) {
+#ifdef CONSOLE_STANDALONE
+    return ps2_available();
+#else
     return uart_available();
+#endif
 }
 
 void console_puts(const char *str) {
     console_lock();
+#ifdef CONSOLE_STANDALONE
+    while (*str) {
+        ssd1306_putc(*str++);
+    }
+#else
     uart_puts(str);
+#endif
     console_unlock();
 }
 
 void console_puts_p(PGM_P str) {
     console_lock();
+#ifdef CONSOLE_STANDALONE
+    char c;
+    while ((c = (char)pgm_read_byte(str++)) != '\0') {
+        ssd1306_putc(c);
+    }
+#else
     uart_puts_p(str);
+#endif
     console_unlock();
 }
 
@@ -92,6 +132,10 @@ void console_put_u32(uint32_t value) {
 
 void console_clear(void) {
     console_lock();
+#ifdef CONSOLE_STANDALONE
+    ssd1306_clear();
+#else
     uart_puts_p(PSTR("\x1b[2J\x1b[H"));
+#endif
     console_unlock();
 }
