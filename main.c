@@ -1,53 +1,133 @@
-#include <avr/io.h>
-#include <avr/interrupt.h>
-#include <util/delay.h>
+#include "app.h"
 #include "console.h"
+#include "kernel.h"
+#include "timer.h"
+#include "eeprom_fs.h"
+#include "shell.h"
+#include <avr/io.h>
+#include <avr/pgmspace.h>
+#include <stddef.h>
 
-int main(void) {
-    // Configure PB5 (Arduino Pin 13 onboard L LED) as output
-    DDRB |= (1 << PB5);
+#define LED_DDR  DDRB
+#define LED_PORT PORTB
+#define LED_PIN  PINB
+#define LED_BIT  PB5
 
-    // Initialize USART0 and ring buffers via the Console Abstraction Layer
-    console_init();
+#define SHELL_STACK_SIZE 224U
+#define BLINK_STACK_SIZE 112U
+#define DEMO_STACK_SIZE  144U
 
-    // Enable global interrupts for USART_RX_vect and USART_UDRE_vect
-    sei();
+static uint8_t shell_stack[SHELL_STACK_SIZE];
+static uint8_t blink_stack[BLINK_STACK_SIZE];
+static uint8_t demo_stack[DEMO_STACK_SIZE];
 
-    // Startup banner stored strictly in Flash (PROGMEM) to preserve SRAM
-    console_puts_p(PSTR("\x1b[2J\x1b[H")); // VT100 clear screen + home cursor
-    console_puts_p(PSTR("========================================\n"));
-    console_puts_p(PSTR("   ArduMini OS - Milestone 2 Booted\n"));
-    console_puts_p(PSTR("   Interrupt-Driven Serial Console\n"));
-    console_puts_p(PSTR("========================================\n"));
-    console_puts_p(PSTR("Type or paste text in PuTTY (115200 8N1):\n\n"));
+static volatile led_mode_t led_mode = LED_MODE_BLINK;
+static volatile int8_t demo_task_id = -1;
 
-    uint16_t blink_counter = 0;
-    char prev_rx = 0;
-
-    while (1) {
-        // Drain all buffered RX characters immediately so burst pastes never overflow
-        char c;
-        while (console_try_getc(&c)) {
-            if (c == '\r') {
-                console_puts_p(PSTR("\r\n"));
-            } else if (c == '\n') {
-                if (prev_rx != '\r') {
-                    console_puts_p(PSTR("\r\n"));
-                }
-            } else if (c == '\b' || c == 0x7F) {
-                console_puts_p(PSTR("\b \b"));
-            } else {
-                console_putc(c);
-            }
-            prev_rx = c;
+static void blink_task(void) {
+    for (;;) {
+        led_mode_t mode = led_mode;
+        if (mode == LED_MODE_ON) {
+            LED_PORT |= (1 << LED_BIT);
+        } else if (mode == LED_MODE_OFF) {
+            LED_PORT &= (uint8_t)~(1 << LED_BIT);
+        } else {
+            LED_PIN = (1 << LED_BIT);
         }
+        task_sleep(500);
+    }
+}
 
-        // Toggle PB5 every 500 ms concurrently with non-blocking serial echo
-        _delay_ms(1);
-        blink_counter++;
-        if (blink_counter >= 500U) {
-            PINB = (1 << PB5);
-            blink_counter = 0;
+static bool is_prime_u16(uint16_t n) {
+    if (n < 2U) {
+        return false;
+    }
+    for (uint16_t d = 2U; (uint32_t)d * d <= n; d++) {
+        if ((n % d) == 0U) {
+            return false;
         }
     }
+    return true;
+}
+
+static void demo_task(void) {
+    uint16_t candidate = 2U;
+    uint32_t primes_found = 0;
+
+    for (;;) {
+        // Busy CPU-bound burst (no yield() calls!) to verify Timer1 preemption
+        uint32_t burst_end = timer_get_ticks() + 150UL;
+        while ((int32_t)(timer_get_ticks() - burst_end) < 0) {
+            if (is_prime_u16(candidate)) {
+                primes_found++;
+            }
+            candidate++;
+            if (candidate > 5000U) {
+                candidate = 2U;
+            }
+        }
+
+        // Print atomically under console_mutex so output never interleaves with shell
+        console_lock();
+        console_puts_p(PSTR("\r\n[demo] tick="));
+        console_put_u32(timer_get_ticks());
+        console_puts_p(PSTR(" primes="));
+        console_put_u32(primes_found);
+        console_puts_p(PSTR("\r\nardumini> "));
+        console_unlock();
+
+        task_sleep(1850);
+    }
+}
+
+void app_led_set_mode(led_mode_t mode) {
+    led_mode = mode;
+    if (mode == LED_MODE_ON) {
+        LED_PORT |= (1 << LED_BIT);
+    } else if (mode == LED_MODE_OFF) {
+        LED_PORT &= (uint8_t)~(1 << LED_BIT);
+    }
+}
+
+led_mode_t app_led_get_mode(void) {
+    return led_mode;
+}
+
+bool app_demo_is_running(void) {
+    if (demo_task_id <= 0) {
+        return false;
+    }
+    const tcb_t *t = kernel_get_tcb((uint8_t)demo_task_id);
+    return (t != NULL && t->state != TASK_UNUSED);
+}
+
+bool app_demo_start(void) {
+    if (app_demo_is_running()) {
+        return false;
+    }
+    demo_task_id = task_create("demo", demo_task, demo_stack, DEMO_STACK_SIZE, 1);
+    return demo_task_id > 0;
+}
+
+bool app_demo_stop(void) {
+    if (!app_demo_is_running()) {
+        demo_task_id = -1;
+        return false;
+    }
+    bool ok = task_kill((uint8_t)demo_task_id);
+    demo_task_id = -1;
+    return ok;
+}
+
+int main(void) {
+    LED_DDR |= (1 << LED_BIT);
+
+    kernel_init();
+    console_init();
+    eepfs_init();
+
+    task_create("shell", shell_task, shell_stack, SHELL_STACK_SIZE, 2);
+    task_create("blink", blink_task, blink_stack, BLINK_STACK_SIZE, 1);
+
+    kernel_start();
 }

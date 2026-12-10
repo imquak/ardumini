@@ -14,7 +14,7 @@ AVRDUDE    := avrdude
 
 CFLAGS     := -mmcu=$(MCU) -DF_CPU=$(F_CPU) $(OPT) -Wall -Wextra -std=gnu11 -MMD -MP
 
-SRCS       := main.c uart.c console.c
+SRCS       := main.c uart.c console.c timer.c kernel.c eeprom_fs.c shell.c
 OBJS       := $(SRCS:.c=.o)
 DEPS       := $(SRCS:.c=.d)
 ELF        := $(TARGET).elf
@@ -42,6 +42,6 @@ flash: $(HEX)
 	$(AVRDUDE) -p $(PART) -c $(PROGRAMMER) -P $(PORT) -b $(BAUD) -U flash:w:$<:i
 
 clean:
-	cmd /c del /f /q $(OBJS) $(DEPS) $(ELF) $(HEX) 2>nul || exit 0
+	cmd /c del /f /q *.o *.d *.su $(ELF) $(HEX) 2>nul || exit 0
 
 -include $(DEPS)
