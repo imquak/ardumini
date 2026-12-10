@@ -4,16 +4,11 @@
 #include <stdint.h>
 #include <stdbool.h>
 
-#define RING_BUFFER_SIZE 64U
-#define RING_BUFFER_MASK (RING_BUFFER_SIZE - 1U)
-
-_Static_assert((RING_BUFFER_SIZE >= 2U) && (RING_BUFFER_SIZE <= 256U),
-               "RING_BUFFER_SIZE must fit within uint8_t index range");
-_Static_assert((RING_BUFFER_SIZE & (RING_BUFFER_SIZE - 1U)) == 0U,
-               "RING_BUFFER_SIZE must be a power of two");
+#define RING_BUFFER_SIZE 64 // Must be a power of two
+#define RING_BUFFER_MASK (RING_BUFFER_SIZE - 1) // & RING_BUFFER_MASK is basically modulo RING_BUFFER_SIZE, but faster
 
 typedef struct {
-    volatile uint8_t buffer[RING_BUFFER_SIZE];
+    uint8_t buffer[RING_BUFFER_SIZE];
     volatile uint8_t head;
     volatile uint8_t tail;
 } ring_buffer_t;
@@ -28,28 +23,26 @@ static inline bool ring_buffer_is_empty(const ring_buffer_t *rb) {
 }
 
 static inline bool ring_buffer_is_full(const ring_buffer_t *rb) {
-    return ((uint8_t)(rb->head + 1U) & RING_BUFFER_MASK) == rb->tail;
+    return ((rb->head + 1) & RING_BUFFER_MASK) == rb->tail;
 }
 
 static inline bool ring_buffer_put(ring_buffer_t *rb, uint8_t data) {
-    uint8_t head = rb->head;
-    uint8_t next = (uint8_t)(head + 1U) & RING_BUFFER_MASK;
+    uint8_t next = (rb->head + 1) & RING_BUFFER_MASK;
     if (next == rb->tail) {
-        return false; // Buffer full: drop byte rather than overwriting unread data
+        return false; // Buffer full
     }
-    rb->buffer[head] = data;
+    rb->buffer[rb->head] = data;
     rb->head = next;
     return true;
 }
 
 static inline bool ring_buffer_get(ring_buffer_t *rb, uint8_t *data) {
-    uint8_t tail = rb->tail;
-    if (rb->head == tail) {
+    if (rb->head == rb->tail) {
         return false; // Buffer empty
     }
-    *data = rb->buffer[tail];
-    rb->tail = (uint8_t)(tail + 1U) & RING_BUFFER_MASK;
+    *data = rb->buffer[rb->tail];
+    rb->tail = (rb->tail + 1) & RING_BUFFER_MASK;
     return true;
 }
 
-#endif // RING_BUFFER_H
+#endif

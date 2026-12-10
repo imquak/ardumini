@@ -1,2 +1,5 @@
 /main.elf
 /main.hex
+*.o
+*.d
+*.su
