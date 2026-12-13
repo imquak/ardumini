@@ -3,8 +3,8 @@
 #include <string.h>
 
 #define EEPFS_MAGIC_LO 0x4DU // 'M'
-#define EEPFS_MAGIC_HI 0x41U // 'A' -> "AM" (ArduMini)
-#define EEPFS_VERSION  1U
+#define EEPFS_MAGIC_HI 0x41U // 'A' -> "AM"
+#define EEPFS_VERSION  2U
 
 #ifdef UNIT_TEST_HOST
 static uint8_t sim_eeprom[EEPFS_TOTAL_SIZE];
@@ -48,6 +48,33 @@ static void eep_update_blk(const void *src, uint16_t addr, uint16_t len) {
 }
 #endif
 
+static uint8_t crc8_update(uint8_t crc, uint8_t byte) {
+    crc ^= byte;
+    for (uint8_t b = 0; b < 8U; b++) {
+        crc = (crc & 0x80U) ? (uint8_t)((crc << 1) ^ 0x07U) : (uint8_t)(crc << 1);
+    }
+    return crc;
+}
+
+static uint8_t eepfs_compute_crc(uint16_t data_offset, uint16_t len) {
+    uint8_t crc = 0;
+    for (uint16_t i = 0; i < len; i++) {
+        crc = crc8_update(crc, eep_read_u8((uint16_t)(EEPFS_DATA_START + data_offset + i)));
+    }
+    return crc;
+}
+
+static void eep_reverse_range(uint16_t left, uint16_t right) {
+    while (left < right) {
+        uint8_t a = eep_read_u8((uint16_t)(EEPFS_DATA_START + left));
+        uint8_t b = eep_read_u8((uint16_t)(EEPFS_DATA_START + right));
+        eep_update_u8((uint16_t)(EEPFS_DATA_START + left), b);
+        eep_update_u8((uint16_t)(EEPFS_DATA_START + right), a);
+        left++;
+        right--;
+    }
+}
+
 static uint16_t slot_addr(uint8_t slot) {
     return (uint16_t)(EEPFS_HEADER_SIZE + ((uint16_t)slot * (uint16_t)sizeof(eepfs_entry_t)));
 }
@@ -80,7 +107,6 @@ static bool name_matches(const char *entry_name, const char *query) {
             return true;
         }
     }
-    // Both matched all 6 characters; query must end here
     return query[EEPFS_NAME_LEN] == '\0';
 }
 
@@ -157,7 +183,6 @@ eepfs_status_t eepfs_write(const char *name, const uint8_t *data, uint16_t len) 
         return EEPFS_ERR_NO_SPACE;
     }
 
-    // Check capacity accounting for potential overwrite of existing file
     eepfs_entry_t entry;
     uint16_t old_len = 0;
     bool exists = eepfs_find(name, NULL, &entry);
@@ -174,7 +199,6 @@ eepfs_status_t eepfs_write(const char *name, const uint8_t *data, uint16_t len) 
         eepfs_rm(name);
     }
 
-    // Find first free FAT slot
     int8_t free_slot = -1;
     for (uint8_t s = 0; s < EEPFS_MAX_FILES; s++) {
         if (!eepfs_read_slot(s, &entry)) {
@@ -191,8 +215,12 @@ eepfs_status_t eepfs_write(const char *name, const uint8_t *data, uint16_t len) 
         return EEPFS_ERR_NO_SPACE;
     }
 
+    uint8_t crc = 0;
     if (len > 0 && data != NULL) {
         eep_update_blk(data, (uint16_t)(EEPFS_DATA_START + write_offset), len);
+        for (uint16_t i = 0; i < len; i++) {
+            crc = crc8_update(crc, data[i]);
+        }
     }
 
     memset(&entry, 0, sizeof(entry));
@@ -201,8 +229,88 @@ eepfs_status_t eepfs_write(const char *name, const uint8_t *data, uint16_t len) 
     }
     entry.offset = write_offset;
     entry.length = len;
+    entry.crc8 = crc;
+    entry.flags = 0;
     eep_update_blk(&entry, slot_addr((uint8_t)free_slot), sizeof(entry));
 
+    return EEPFS_OK;
+}
+
+eepfs_status_t eepfs_append(const char *name, const uint8_t *data, uint16_t len) {
+    if (!valid_name(name)) {
+        return EEPFS_ERR_BAD_NAME;
+    }
+
+    uint8_t slot = 0;
+    eepfs_entry_t entry;
+    if (!eepfs_find(name, &slot, &entry)) {
+        return eepfs_write(name, data, len);
+    }
+    if (len == 0) {
+        return EEPFS_OK;
+    }
+
+    uint16_t total_used = eepfs_used_bytes();
+    if (len > EEPFS_DATA_SIZE || (uint16_t)(total_used + len) > EEPFS_DATA_SIZE) {
+        return EEPFS_ERR_NO_SPACE;
+    }
+
+    // If this file is not at the end of the data region, rotate it to the end in O(1) RAM
+    uint16_t file_end = (uint16_t)(entry.offset + entry.length);
+    if (file_end < total_used && entry.length > 0U) {
+        uint16_t old_off = entry.offset;
+        uint16_t old_len = entry.length;
+
+        eep_reverse_range(old_off, (uint16_t)(old_off + old_len - 1U));
+        eep_reverse_range((uint16_t)(old_off + old_len), (uint16_t)(total_used - 1U));
+        eep_reverse_range(old_off, (uint16_t)(total_used - 1U));
+
+        eepfs_entry_t other;
+        for (uint8_t s = 0; s < EEPFS_MAX_FILES; s++) {
+            if (s != slot && eepfs_read_slot(s, &other) && other.offset > old_off) {
+                other.offset = (uint16_t)(other.offset - old_len);
+                eep_update_blk(&other, slot_addr(s), sizeof(other));
+            }
+        }
+        entry.offset = (uint16_t)(total_used - old_len);
+    } else if (entry.length == 0U) {
+        entry.offset = total_used;
+    }
+
+    if (data != NULL) {
+        eep_update_blk(data, (uint16_t)(EEPFS_DATA_START + total_used), len);
+    }
+
+    entry.length = (uint16_t)(entry.length + len);
+    entry.crc8 = eepfs_compute_crc(entry.offset, entry.length);
+    eep_update_blk(&entry, slot_addr(slot), sizeof(entry));
+    return EEPFS_OK;
+}
+
+eepfs_status_t eepfs_mv(const char *old_name, const char *new_name) {
+    if (!valid_name(old_name) || !valid_name(new_name)) {
+        return EEPFS_ERR_BAD_NAME;
+    }
+
+    uint8_t slot = 0;
+    eepfs_entry_t entry;
+    if (!eepfs_find(old_name, &slot, &entry)) {
+        return EEPFS_ERR_NOT_FOUND;
+    }
+
+    if (name_matches(entry.name, new_name)) {
+        return EEPFS_OK;
+    }
+
+    if (eepfs_find(new_name, NULL, NULL)) {
+        return EEPFS_ERR_EXISTS;
+    }
+
+    memset(entry.name, 0, sizeof(entry.name));
+    for (uint8_t i = 0; i < EEPFS_NAME_LEN && new_name[i] != '\0'; i++) {
+        entry.name[i] = new_name[i];
+    }
+    eep_update_blk(&entry, slot_addr(slot), sizeof(entry));
     return EEPFS_OK;
 }
 
@@ -218,6 +326,13 @@ uint16_t eepfs_read_chunk(const eepfs_entry_t *entry, uint16_t pos, uint8_t *buf
     return len;
 }
 
+bool eepfs_verify_entry(const eepfs_entry_t *entry) {
+    if (entry == NULL || entry->name[0] == '\0') {
+        return false;
+    }
+    return eepfs_compute_crc(entry->offset, entry->length) == entry->crc8;
+}
+
 eepfs_status_t eepfs_rm(const char *name) {
     uint8_t slot = 0;
     eepfs_entry_t entry;
@@ -229,11 +344,9 @@ eepfs_status_t eepfs_rm(const char *name) {
     uint16_t del_off = entry.offset;
     uint16_t del_len = entry.length;
 
-    // Clear FAT slot
     memset(&entry, 0, sizeof(entry));
     eep_update_blk(&entry, slot_addr(slot), sizeof(entry));
 
-    // Compact trailing data bytes to eliminate external fragmentation
     if (del_len > 0 && (uint16_t)(del_off + del_len) <= total_used) {
         for (uint16_t p = (uint16_t)(del_off + del_len); p < total_used; p++) {
             uint8_t b = eep_read_u8((uint16_t)(EEPFS_DATA_START + p));
