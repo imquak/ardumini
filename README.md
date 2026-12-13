@@ -56,7 +56,7 @@ demo <on|off>                 toggle background CPU + mutex test task
 
 ```text
 write note hello              create/overwrite a file
-append note " world"          append to a file
+append note _world            append to a file
 cat note                      print file contents (verifies CRC-8)
 hexdump note                  inspect raw bytes
 mv note notes                 rename a file
