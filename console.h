@@ -13,6 +13,7 @@ void console_putc(char c);
 char console_getc(void);
 bool console_try_getc(char *c);
 bool console_available(void);
+uint16_t console_rx_dropped(void);
 
 void console_puts(const char *str);
 void console_puts_p(PGM_P str);

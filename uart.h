@@ -9,15 +9,13 @@
 
 void uart_init(void);
 
-// Non-blocking checks and read
 bool uart_available(void);
 bool uart_try_getc(char *c);
+uint16_t uart_rx_dropped(void);
 
-// Blocking byte I/O (driven by TX/RX ring buffers)
 void uart_putc(char c);
 char uart_getc(void);
 
-// String & Flash-string helpers (normalizes '\n' -> "\r\n")
 void uart_puts(const char *str);
 void uart_puts_p(PGM_P str);
 

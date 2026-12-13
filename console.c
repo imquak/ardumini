@@ -59,6 +59,10 @@ bool console_available(void) {
     return uart_available();
 }
 
+uint16_t console_rx_dropped(void) {
+    return uart_rx_dropped();
+}
+
 void console_puts(const char *str) {
     console_lock();
     uart_puts(str);
