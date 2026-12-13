@@ -2,16 +2,24 @@
 #include "timer.h"
 #include <avr/io.h>
 #include <avr/interrupt.h>
+#include <avr/pgmspace.h>
 #include <avr/sleep.h>
+#include <avr/wdt.h>
 #include <stddef.h>
 
-#define IDLE_STACK_SIZE 96U
+#define IDLE_STACK_SIZE 80U
 
-// Linker symbols from avr-libc standard linker script for SRAM footprint audit
 extern uint8_t __data_start;
 extern uint8_t __data_end;
 extern uint8_t __bss_start;
 extern uint8_t __bss_end;
+
+// Clear MCUSR and disable Watchdog Timer early on reset to prevent WDT reboot loops
+void kernel_wdt_early_init(void) __attribute__((naked, used, section(".init3")));
+void kernel_wdt_early_init(void) {
+    MCUSR = 0;
+    wdt_disable();
+}
 
 // Accessed directly from naked inline assembly context switchers
 volatile uint8_t * volatile g_current_sp __attribute__((used)) = NULL;
@@ -21,8 +29,38 @@ static uint8_t current_task = 0;
 static uint8_t idle_stack[IDLE_STACK_SIZE];
 static mutex_t *mutex_list = NULL;
 
-// Save PC (already on stack) + r0, SREG, r1..r31 onto active task's stack,
-// clearing r1 (avr-gcc zero-register invariant) and capturing SP in g_current_sp.
+static void emergency_uart_putc(char c) {
+    if (c == '\n') {
+        while (!(UCSR0A & (1 << UDRE0))) {}
+        UDR0 = '\r';
+    }
+    while (!(UCSR0A & (1 << UDRE0))) {}
+    UDR0 = (uint8_t)c;
+}
+
+static void emergency_uart_puts(const char *s) {
+    while (*s) {
+        emergency_uart_putc(*s++);
+    }
+}
+
+static void emergency_uart_puts_p(PGM_P s) {
+    char c;
+    while ((c = (char)pgm_read_byte(s++)) != '\0') {
+        emergency_uart_putc(c);
+    }
+}
+
+static void kernel_stack_panic(const tcb_t *t) __attribute__((noreturn));
+static void kernel_stack_panic(const tcb_t *t) {
+    cli();
+    emergency_uart_puts_p(PSTR("\n[PANIC] Stack overflow in task: "));
+    emergency_uart_puts(t->name);
+    emergency_uart_puts_p(PSTR("\nRebooting via WDT...\n"));
+    for (volatile uint16_t d = 0; d < 20000U; d++) {}
+    kernel_reboot();
+}
+
 #define SAVE_CONTEXT()                                      \
     __asm__ __volatile__(                                   \
         "push r0                    \n\t"                   \
@@ -67,8 +105,6 @@ static mutex_t *mutex_list = NULL;
         "sts  g_current_sp + 1, r27 \n\t"                   \
     )
 
-// Switch SP to g_current_sp, pop r31..r1, restore SREG (keeping I=0 until reti),
-// pop r0, and atomically pop PC + set I=1 via reti.
 #define RESTORE_CONTEXT_AND_RETI()                          \
     __asm__ __volatile__(                                   \
         "lds  r26, g_current_sp     \n\t"                   \
@@ -122,32 +158,35 @@ static void idle_task(void) {
 }
 
 static void task_exit_trampoline(void) {
-    // Safety fallback if a task function ever returns instead of looping forever
     task_kill(current_task);
     for (;;) {
         yield();
     }
 }
 
-// Called strictly with interrupts disabled from yield() (is_tick=0) or TIMER1_COMPA_vect (is_tick=1)
 void kernel_schedule(uint8_t is_tick) __attribute__((used, noinline));
 void kernel_schedule(uint8_t is_tick) {
-    if (tasks[current_task].state != TASK_UNUSED) {
-        tasks[current_task].sp = (uint8_t *)g_current_sp;
-        if (tasks[current_task].state == TASK_RUNNING) {
-            tasks[current_task].state = TASK_READY;
+    tcb_t *cur = &tasks[current_task];
+    if (cur->state != TASK_UNUSED) {
+        // Active runtime stack-canary check on bottom guard bytes
+        if (cur->stack_base[0] != STACK_CANARY || cur->stack_base[1] != STACK_CANARY) {
+            kernel_stack_panic(cur);
+        }
+        cur->sp = (uint8_t *)g_current_sp;
+        if (cur->state == TASK_RUNNING) {
+            cur->state = TASK_READY;
         }
     }
 
     if (is_tick) {
         uint32_t now = ++g_system_ticks;
-        if (tasks[current_task].state != TASK_UNUSED) {
-            tasks[current_task].cpu_ticks++;
+        if (cur->state != TASK_UNUSED) {
+            cur->cpu_ticks++;
         }
 
-        // Wake any sleeping tasks whose deadline has elapsed (wrap-around safe)
+        // Wake expired sleep tasks (wait_obj == NULL)
         for (uint8_t i = 0; i < MAX_TASKS; i++) {
-            if (tasks[i].state == TASK_BLOCKED && tasks[i].wait_mutex == NULL) {
+            if (tasks[i].state == TASK_BLOCKED && tasks[i].wait_obj == NULL) {
                 if ((int32_t)(now - tasks[i].wake_tick) >= 0) {
                     tasks[i].state = TASK_READY;
                 }
@@ -155,9 +194,8 @@ void kernel_schedule(uint8_t is_tick) {
         }
     }
 
-    // Priority + round-robin selection: pick highest priority READY task,
-    // scanning past current_task so equal-priority tasks rotate fairly.
-    uint8_t best_idx = 0; // Idle task (slot 0) is always runnable
+    // Priority + round-robin selection
+    uint8_t best_idx = 0;
     uint8_t best_prio = 0;
     for (uint8_t offset = 1; offset <= MAX_TASKS; offset++) {
         uint8_t idx = (uint8_t)((current_task + offset) % MAX_TASKS);
@@ -187,7 +225,6 @@ void kernel_init(void) {
     g_current_sp = NULL;
     mutex_list = NULL;
 
-    // Task 0 is always the lowest-priority idle task (SLEEP_MODE_IDLE)
     task_create("idle", idle_task, idle_stack, IDLE_STACK_SIZE, 0);
 }
 
@@ -212,27 +249,23 @@ int8_t task_create(const char *name, void (*entry)(void),
         return -1;
     }
 
-    // Paint entire stack with 0xAA canary pattern for high-water mark auditing
     for (uint16_t i = 0; i < stack_size; i++) {
         stack[i] = STACK_CANARY;
     }
 
     uint8_t *sp = &stack[stack_size - 1U];
 
-    // Push safety exit trampoline underneath task entry point (AVR big-endian PC: low first, high second)
     uint16_t exit_addr = (uint16_t)task_exit_trampoline;
     *sp-- = (uint8_t)(exit_addr & 0xFFU);
     *sp-- = (uint8_t)((exit_addr >> 8) & 0xFFU);
 
-    // Push task entry address for initial RETI
     uint16_t entry_addr = (uint16_t)entry;
     *sp-- = (uint8_t)(entry_addr & 0xFFU);
     *sp-- = (uint8_t)((entry_addr >> 8) & 0xFFU);
 
-    // Fake initial register frame matching SAVE_CONTEXT order: r0, SREG, r1..r31
     *sp-- = 0x00; // r0
-    *sp-- = 0x00; // SREG (I=0 here; RETI sets I=1 atomically on task entry)
-    *sp-- = 0x00; // r1 (avr-gcc zero register)
+    *sp-- = 0x00; // SREG
+    *sp-- = 0x00; // r1
     for (uint8_t r = 2; r <= 31; r++) {
         *sp-- = 0x00;
     }
@@ -243,7 +276,7 @@ int8_t task_create(const char *name, void (*entry)(void),
     t->stack_size = stack_size;
     t->wake_tick = 0;
     t->cpu_ticks = 0;
-    t->wait_mutex = NULL;
+    t->wait_obj = NULL;
     t->priority = priority;
     t->id = (uint8_t)slot;
     t->state = TASK_READY;
@@ -263,7 +296,7 @@ int8_t task_create(const char *name, void (*entry)(void),
 
 bool task_kill(uint8_t id) {
     if (id == 0 || id >= MAX_TASKS) {
-        return false; // Never kill idle task (slot 0) or invalid IDs
+        return false;
     }
 
     uint8_t sreg = SREG;
@@ -274,16 +307,15 @@ bool task_kill(uint8_t id) {
     }
 
     tasks[id].state = TASK_UNUSED;
-    tasks[id].wait_mutex = NULL;
+    tasks[id].wait_obj = NULL;
 
-    // Release any mutexes owned by the killed task so waiters don't deadlock
     for (mutex_t *m = mutex_list; m != NULL; m = m->next) {
         if (m->locked && m->owner == id) {
             m->locked = false;
             m->owner = 0xFFU;
             for (uint8_t i = 0; i < MAX_TASKS; i++) {
-                if (tasks[i].state == TASK_BLOCKED && tasks[i].wait_mutex == m) {
-                    tasks[i].wait_mutex = NULL;
+                if (tasks[i].state == TASK_BLOCKED && tasks[i].wait_obj == m) {
+                    tasks[i].wait_obj = NULL;
                     tasks[i].state = TASK_READY;
                 }
             }
@@ -291,7 +323,7 @@ bool task_kill(uint8_t id) {
     }
 
     if (id == current_task) {
-        yield(); // Switches away permanently; never returns
+        yield();
     }
 
     SREG = sreg;
@@ -325,7 +357,7 @@ void task_sleep(uint32_t ms) {
     uint8_t sreg = SREG;
     cli();
     tasks[current_task].wake_tick = g_system_ticks + ms;
-    tasks[current_task].wait_mutex = NULL;
+    tasks[current_task].wait_obj = NULL;
     tasks[current_task].state = TASK_BLOCKED;
     yield();
     SREG = sreg;
@@ -334,7 +366,6 @@ void task_sleep(uint32_t ms) {
 void kernel_start(void) {
     cli();
 
-    // Pick initial highest-priority ready task
     uint8_t first = 0;
     uint8_t best_prio = 0;
     for (uint8_t i = 0; i < MAX_TASKS; i++) {
@@ -348,11 +379,17 @@ void kernel_start(void) {
     tasks[current_task].state = TASK_RUNNING;
     g_current_sp = tasks[current_task].sp;
 
-    // Start 1 ms Timer1 hardware heartbeat while interrupts are still masked
     timer1_init();
 
     RESTORE_CONTEXT_AND_RETI();
     __builtin_unreachable();
+}
+
+void kernel_reboot(void) {
+    cli();
+    wdt_enable(WDTO_15MS);
+    for (;;) {
+    }
 }
 
 void mutex_init(mutex_t *m) {
@@ -360,7 +397,6 @@ void mutex_init(mutex_t *m) {
     cli();
     m->locked = false;
     m->owner = 0xFFU;
-    // Register in mutex_list if not already present
     bool found = false;
     for (mutex_t *cur = mutex_list; cur != NULL; cur = cur->next) {
         if (cur == m) {
@@ -385,7 +421,7 @@ void mutex_lock(mutex_t *m) {
             SREG = sreg;
             return;
         }
-        tasks[current_task].wait_mutex = m;
+        tasks[current_task].wait_obj = m;
         tasks[current_task].state = TASK_BLOCKED;
         yield();
         SREG = sreg;
@@ -401,8 +437,8 @@ void mutex_unlock(mutex_t *m) {
 
         bool woke_higher = false;
         for (uint8_t i = 0; i < MAX_TASKS; i++) {
-            if (tasks[i].state == TASK_BLOCKED && tasks[i].wait_mutex == m) {
-                tasks[i].wait_mutex = NULL;
+            if (tasks[i].state == TASK_BLOCKED && tasks[i].wait_obj == m) {
+                tasks[i].wait_obj = NULL;
                 tasks[i].state = TASK_READY;
                 if (tasks[i].priority > tasks[current_task].priority) {
                     woke_higher = true;
@@ -412,6 +448,68 @@ void mutex_unlock(mutex_t *m) {
         if (woke_higher) {
             yield();
         }
+    }
+    SREG = sreg;
+}
+
+void sem_init(sem_t *s, uint8_t initial_count, uint8_t max_count) {
+    uint8_t sreg = SREG;
+    cli();
+    s->count = initial_count;
+    s->max_count = max_count;
+    SREG = sreg;
+}
+
+bool sem_trywait(sem_t *s) {
+    uint8_t sreg = SREG;
+    cli();
+    if (s->count > 0U) {
+        s->count--;
+        SREG = sreg;
+        return true;
+    }
+    SREG = sreg;
+    return false;
+}
+
+void sem_wait(sem_t *s) {
+    for (;;) {
+        uint8_t sreg = SREG;
+        cli();
+        if (s->count > 0U) {
+            s->count--;
+            SREG = sreg;
+            return;
+        }
+        tasks[current_task].wait_obj = s;
+        tasks[current_task].state = TASK_BLOCKED;
+        yield();
+        SREG = sreg;
+    }
+}
+
+void sem_post(sem_t *s) {
+    uint8_t sreg = SREG;
+    cli();
+    if (s->count < s->max_count) {
+        s->count++;
+    }
+
+    // Wake highest-priority blocked waiter so it can claim the incremented count
+    int8_t best_waiter = -1;
+    uint8_t best_prio = 0;
+    for (uint8_t i = 0; i < MAX_TASKS; i++) {
+        if (tasks[i].state == TASK_BLOCKED && tasks[i].wait_obj == s) {
+            if (best_waiter < 0 || tasks[i].priority > best_prio) {
+                best_waiter = (int8_t)i;
+                best_prio = tasks[i].priority;
+            }
+        }
+    }
+
+    if (best_waiter >= 0) {
+        tasks[best_waiter].wait_obj = NULL;
+        tasks[best_waiter].state = TASK_READY;
     }
     SREG = sreg;
 }

@@ -22,12 +22,17 @@ typedef struct mutex {
 } mutex_t;
 
 typedef struct {
+    volatile uint8_t count;
+    uint8_t max_count;
+} sem_t;
+
+typedef struct {
     uint8_t *sp;
     uint8_t *stack_base;
     uint16_t stack_size;
     uint32_t wake_tick;
     uint32_t cpu_ticks;
-    const mutex_t *wait_mutex;
+    const void *wait_obj; // Points to mutex_t or sem_t when TASK_BLOCKED on IPC; NULL for sleep
     task_state_t state;
     uint8_t priority;
     uint8_t id;
@@ -41,13 +46,19 @@ bool task_kill(uint8_t id);
 void yield(void);
 void task_sleep(uint32_t ms);
 void kernel_start(void) __attribute__((noreturn));
+void kernel_reboot(void) __attribute__((noreturn));
 
 // Synchronization primitives
 void mutex_init(mutex_t *m);
 void mutex_lock(mutex_t *m);
 void mutex_unlock(mutex_t *m);
 
-// Kernel telemetry & introspection (for ps / mem commands)
+void sem_init(sem_t *s, uint8_t initial_count, uint8_t max_count);
+bool sem_trywait(sem_t *s);
+void sem_wait(sem_t *s);
+void sem_post(sem_t *s);
+
+// Kernel telemetry & introspection
 const tcb_t *kernel_get_tcb(uint8_t id);
 uint8_t kernel_current_task_id(void);
 uint16_t kernel_task_stack_used(uint8_t id);
