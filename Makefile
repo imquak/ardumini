@@ -6,7 +6,6 @@ BAUD       := 115200
 PROGRAMMER := arduino
 OPT        := -Os
 TARGET     := main
-CONSOLE    ?= uart
 
 CC         := avr-gcc
 OBJCOPY    := avr-objcopy
@@ -15,14 +14,7 @@ AVRDUDE    := avrdude
 
 CFLAGS     := -mmcu=$(MCU) -DF_CPU=$(F_CPU) $(OPT) -Wall -Wextra -std=gnu11 -MMD -MP
 
-COMMON_SRCS := main.c console.c timer.c kernel.c eeprom_fs.c shell.c
-ifeq ($(CONSOLE),standalone)
-CFLAGS     += -DCONSOLE_STANDALONE
-SRCS       := $(COMMON_SRCS) ps2.c ssd1306.c
-else
-SRCS       := $(COMMON_SRCS) uart.c
-endif
-
+SRCS       := main.c uart.c console.c timer.c kernel.c eeprom_fs.c shell.c
 OBJS       := $(SRCS:.c=.o)
 DEPS       := $(SRCS:.c=.d)
 ELF        := $(TARGET).elf
