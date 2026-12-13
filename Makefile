@@ -14,7 +14,7 @@ AVRDUDE    := avrdude
 
 CFLAGS     := -mmcu=$(MCU) -DF_CPU=$(F_CPU) $(OPT) -Wall -Wextra -std=gnu11 -MMD -MP
 
-SRCS       := main.c uart.c console.c timer.c kernel.c eeprom_fs.c shell.c
+SRCS       := main.c uart.c console.c timer.c kernel.c slab.c eeprom_fs.c hw.c vm.c shell.c
 OBJS       := $(SRCS:.c=.o)
 DEPS       := $(SRCS:.c=.d)
 ELF        := $(TARGET).elf

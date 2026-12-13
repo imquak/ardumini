@@ -16,4 +16,7 @@ bool app_demo_start(void);
 bool app_demo_stop(void);
 bool app_demo_is_running(void);
 
+bool app_vm_start(const char *filename);
+bool app_vm_is_running(void);
+
 #endif // APP_H
